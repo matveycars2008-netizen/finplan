@@ -915,18 +915,18 @@
             <input type="number" id="set-base-cons" step="0.1" inputmode="decimal" class="input tabular" />
           </div>
           <div class="form-group">
-            <label class="form-label">Цена бензина (₴/л)</label>
-            <input type="number" id="set-price" step="0.01" inputmode="decimal" class="input tabular" />
-          </div>
-        </div>
-        <div class="grid grid-2" style="margin-bottom:12px;">
+        <div class="grid grid-3" style="margin-bottom:12px;">
           <div class="form-group">
             <label class="form-label">Объём бака (л) для «До полного»</label>
             <input type="number" id="set-cap" step="1" inputmode="decimal" class="input tabular" />
           </div>
           <div class="form-group">
-            <label class="form-label">Буфер бака на 1-е число след. месяца (км)</label>
+            <label class="form-label">Буфер бака на 1-е число (км)</label>
             <input type="number" id="set-buffer-km" step="10" inputmode="decimal" class="input tabular" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">Подушка наличных на 1-е число (₴)</label>
+            <input type="number" id="set-cash-buffer" step="100" inputmode="decimal" class="input tabular" />
           </div>
         </div>
         <div class="row-between" style="flex-wrap:wrap;">
@@ -1142,6 +1142,7 @@
           fuelPrice: 58.82,
           tankCapacityLiters: 55,
           endMonthTankBufferKm: 100,
+          endMonthCashBuffer: 0,
           autoAdjust5Shifts: true,
           lastAdjustedShiftCount: 0,
           lastCycleNotice: null,
@@ -1152,7 +1153,7 @@
           maxShiftHours: 10,
           rates: { bad: 400, avg: 500, above: 600, good: 700 },
           dayWeights: { 1: 0.88, 2: 0.88, 3: 0.96, 4: 0.96, 5: 1.18, 6: 1.18, 0: 1.00 },
-          startDate: '2026-12-01',
+          startDate: '2026-12-02',
           startCash: 6100,
           startTankLiters: 18.19
         },
@@ -1169,7 +1170,7 @@
           { id: 'rule_salary', title: 'Зарплата', type: 'income', amount: 7000, freq: 'monthly', dayOfMonth: 15, activeFrom: '2026-12-01' }
         ],
         recurringOverrides: {
-          'rule_car_2026-12-01': { status: 'paid' }
+          'rule_car_2026-12-01': { status: 'paid', preStart: true }
         },
         debts: [
           { id: 'debt_papa', title: 'Папе', totalAmount: 16000, paidAmount: 0, dueDate: '2026-12-16', note: 'Вернуть 16 декабря' },
@@ -1202,6 +1203,7 @@
           fuelPrice: 58.82,
           tankCapacityLiters: 55,
           endMonthTankBufferKm: 100,
+          endMonthCashBuffer: 0,
           autoAdjust5Shifts: true,
           lastAdjustedShiftCount: 0,
           lastCycleNotice: null,
@@ -1255,6 +1257,17 @@
             },
             closedDays: parsed.closedDays || {}
           };
+          // Авто-исправление старой сохранённой версии, где 1 дек списывалось повторно из стартовых 6 100 ₴
+          if (
+            state.settings.startDate === '2026-12-01' &&
+            safeNum(state.settings.startCash) === 6100 &&
+            state.recurringOverrides?.['rule_car_2026-12-01']?.status === 'paid' &&
+            !state.recurringOverrides?.['rule_car_2026-12-01']?.preStart
+          ) {
+            state.settings.startDate = '2026-12-02';
+            state.recurringOverrides['rule_car_2026-12-01'].preStart = true;
+            saveState();
+          }
           return;
         }
       } catch (e) {}
@@ -1504,7 +1517,7 @@
               items.push({
                 id, ruleId: rule.id, title: rule.title, type: rule.type,
                 amount: ov.amount !== undefined ? safeNum(ov.amount) : safeNum(rule.amount),
-                date: dateStr, status: ov.status || 'pending'
+                date: dateStr, status: ov.status || 'pending', preStart: !!ov.preStart
               });
             }
           }
@@ -1518,7 +1531,7 @@
           items.push({
             id, ruleId: rule.id, title: rule.title, type: rule.type,
             amount: ov.amount !== undefined ? safeNum(ov.amount) : safeNum(rule.amount),
-            date: dateStr, status: ov.status || 'pending'
+            date: dateStr, status: ov.status || 'pending', preStart: !!ov.preStart
           });
         }
       });
@@ -1544,7 +1557,7 @@
       let guard = 0;
       while (ym <= endYM && guard < 120) {
         getRecurringInstancesForMonth(ym).forEach(inst => {
-          if (inst.status === 'paid' && cmp(inst.date)) {
+          if (inst.status === 'paid' && !inst.preStart && cmp(inst.date)) {
             cash += inst.type === 'income' ? inst.amount : -inst.amount;
           }
         });
@@ -1554,8 +1567,137 @@
       return Math.round(cash);
     }
 
+    /* ==================== HELPER: REMAINING CATEGORY BUDGET ==================== */
+    function getRemainingCategoryBudgetForMonth(ym) {
+      let total = 0;
+      state.categories.forEach(cat => {
+        const lim = safeNum(cat.monthlyLimit);
+        if (lim > 0) {
+          const sp = getCategorySpentInMonth(cat.id, ym);
+          total += Math.max(0, lim - sp.totalSpent);
+        }
+      });
+      return Math.round(total);
+    }
+
+    /* ==================== HELPER: INTERMEDIATE DEADLINE CHECK ==================== */
+    function findWorstIntermediateGap(ym, dayPlans, horizonStart, startCashSim, startTankLitersSim, R_km, activeCons) {
+      const s = state.settings;
+      const { lastDate } = getMonthBounds(ym);
+      const activeDate = state.activeDate;
+      const fuelPrice = Math.max(1, safeNum(s.fuelPrice, 58.82));
+      const cap = Math.max(1, safeNum(s.tankCapacityLiters, 55));
+      const bufLiters = (Math.max(0, safeNum(s.endMonthTankBufferKm, 100)) * activeCons) / 100;
+      const recItems = getRecurringInstancesForMonth(ym);
+
+      // Прогнозируемый остаток сжигаемого топлива от каждого дня до конца месяца
+      const simLitersByDay = {};
+      let c = horizonStart;
+      let guard = 0;
+      while (c <= lastDate && guard < 40) {
+        guard++;
+        const dp = dayPlans[c];
+        const actualDayBal = state.shiftLogs
+          .filter(l => l.date === c && l.mode === 'shift')
+          .reduce((a, b) => a + safeNum(b.appBalance), 0);
+        const isClosed = c === activeDate && !!state.closedDays[activeDate];
+        const remTarget = dp && !isClosed ? Math.max(0, dp.targetApp - actualDayBal) : 0;
+        simLitersByDay[c] = R_km > 0 ? ((remTarget / R_km) * activeCons) / 100 : 0;
+        c = addDaysStr(c, 1);
+      }
+
+      const remLitersAfter = {};
+      let accL = 0;
+      for (let ds = lastDate; ds >= horizonStart; ds = addDaysStr(ds, -1)) {
+        remLitersAfter[ds] = accL;
+        accL += (simLitersByDay[ds] || 0);
+      }
+
+      // Распределение остатков лимитов всех категорий по четвергам (или на последний день)
+      let catRem = getRemainingCategoryBudgetForMonth(ym);
+      const thursdays = [];
+      for (let ds = horizonStart; ds <= lastDate; ds = addDaysStr(ds, 1)) {
+        if (parseDate(ds).getDay() === 4) thursdays.push(ds);
+      }
+      const catChunk = thursdays.length > 0 ? Math.round(catRem / thursdays.length) : catRem;
+
+      let cash = startCashSim;
+      let tankL = startTankLitersSim;
+      let worstGap = null;
+
+      for (let ds = horizonStart; ds <= lastDate; ds = addDaysStr(ds, 1)) {
+        const dp = dayPlans[ds];
+        const actualDayBal = state.shiftLogs
+          .filter(l => l.date === ds && l.mode === 'shift')
+          .reduce((a, b) => a + safeNum(b.appBalance), 0);
+        const isClosed = ds === activeDate && !!state.closedDays[activeDate];
+        const remTarget = dp && !isClosed ? Math.max(0, dp.targetApp - actualDayBal) : 0;
+
+        if (remTarget > 0) {
+          cash += remTarget;
+          const simL = simLitersByDay[ds] || 0;
+          tankL -= simL;
+          if (tankL < 4) {
+            const needToMonthEnd = Math.max(0, (remLitersAfter[ds] || 0) + bufLiters - tankL);
+            const stdFill = Math.min(cap * 0.55, 30);
+            const fillL = Math.max(Math.max(0, -tankL) + 1.5, Math.min(stdFill, needToMonthEnd));
+            if (fillL > 0.1) {
+              tankL += fillL;
+              cash -= Math.round(fillL * fuelPrice);
+            }
+          }
+        }
+
+        // Регулярные платежи и просроченные неоплаченные на horizonStart
+        recItems.forEach(r => {
+          if (r.status !== 'pending' || r.preStart) return;
+          const match = r.date === ds || (ds === horizonStart && r.date < horizonStart);
+          if (match) cash += r.type === 'income' ? r.amount : -r.amount;
+        });
+
+        state.extraIncomes.forEach(i => {
+          if (i.status === 'planned' && getMonthKey(i.date) === ym) {
+            const match = i.date === ds || (ds === horizonStart && i.date < horizonStart);
+            if (match) cash += safeNum(i.amount);
+          }
+        });
+
+        state.debts.forEach(d => {
+          const rem = Math.max(0, safeNum(d.totalAmount) - safeNum(d.paidAmount));
+          if (rem <= 0) return;
+          const match = d.dueDate === ds || (ds === horizonStart && d.dueDate < horizonStart);
+          if (match) cash -= rem;
+        });
+
+        state.goals.forEach(g => {
+          if (!g.includeInMonthPlan) return;
+          const rem = Math.max(0, safeNum(g.targetAmount) - safeNum(g.savedAmount));
+          if (rem <= 0) return;
+          const match = g.dueDate === ds || (ds === horizonStart && g.dueDate < horizonStart);
+          if (match) cash -= rem;
+        });
+
+        if (catRem > 0) {
+          if ((thursdays.length > 0 && parseDate(ds).getDay() === 4) || (thursdays.length === 0 && ds === lastDate)) {
+            const take = ds === (thursdays[thursdays.length - 1] || lastDate) ? catRem : Math.min(catRem, catChunk);
+            catRem -= take;
+            cash -= take;
+          }
+        }
+
+        if (cash < -50 && ds < lastDate) {
+          const deficit = Math.abs(Math.round(cash));
+          if (!worstGap || deficit > worstGap.deficit) {
+            worstGap = { date: ds, deficit };
+          }
+        }
+      }
+
+      return worstGap;
+    }
+
     /* ==================== CORE MONTH GOAL ENGINE (R_km) ==================== */
-    function computeMonthPlan(ym) {
+    function computeMonthPlan(ym, options = {}) {
       const s = state.settings;
       const { daysInMonth, firstDate, lastDate } = getMonthBounds(ym);
       const activeDate = state.activeDate;
@@ -1585,7 +1727,9 @@
       } else {
         const bufKm = Math.max(0, safeNum(s.endMonthTankBufferKm, 100));
         const bufLiters = Number(((bufKm * activeCons) / 100).toFixed(2));
-        currentCash = 0;
+        currentCash = options.startCashOverride !== undefined
+          ? safeNum(options.startCashOverride)
+          : Math.max(0, safeNum(s.endMonthCashBuffer, 0));
         currentTank = {
           liters: bufLiters,
           kmLeft: Math.round(bufKm),
@@ -1597,7 +1741,8 @@
       const recItems = getRecurringInstancesForMonth(ym);
       let pendingRecExp = 0, pendingRecInc = 0;
       recItems.forEach(inst => {
-        if (inst.status === 'pending' && inst.date >= horizonStart) {
+        // Учитываем все неоплаченные регулярные события месяца (включая просроченные)
+        if (inst.status === 'pending' && !inst.preStart) {
           if (inst.type === 'expense') pendingRecExp += inst.amount;
           else pendingRecInc += inst.amount;
         }
@@ -1605,7 +1750,7 @@
 
       let pendingExtraInc = 0;
       state.extraIncomes.forEach(inc => {
-        if (inc.status === 'planned' && getMonthKey(inc.date) === ym && inc.date >= horizonStart) {
+        if (inc.status === 'planned' && getMonthKey(inc.date) === ym) {
           pendingExtraInc += safeNum(inc.amount);
         }
       });
@@ -1615,7 +1760,7 @@
         const rem = Math.max(0, safeNum(d.totalAmount) - safeNum(d.paidAmount));
         if (rem <= 0) return;
         const dYM = getMonthKey(d.dueDate);
-        if (dYM === ym && d.dueDate >= horizonStart) pendingDebts += rem;
+        if (dYM === ym) pendingDebts += rem;
         else if (isCurrentMonth && dYM < ym) pendingDebts += rem;
       });
 
@@ -1624,23 +1769,17 @@
         const rem = Math.max(0, safeNum(g.targetAmount) - safeNum(g.savedAmount));
         if (rem <= 0 || !g.includeInMonthPlan) return;
         const gYM = getMonthKey(g.dueDate);
-        if (gYM === ym && g.dueDate >= horizonStart) pendingGoals += rem;
+        if (gYM === ym) pendingGoals += rem;
         else if (isCurrentMonth && gYM < ym) pendingGoals += rem;
       });
 
-      let remainingCategoryLimits = 0;
-      state.categories.forEach(cat => {
-        const lim = safeNum(cat.monthlyLimit);
-        if (lim > 0) {
-          const sp = getCategorySpentInMonth(cat.id, ym);
-          remainingCategoryLimits += Math.max(0, lim - sp.totalSpent);
-        }
-      });
+      const remainingCategoryLimits = getRemainingCategoryBudgetForMonth(ym);
+      const endCashBuf = isPastMonth ? 0 : Math.max(0, safeNum(s.endMonthCashBuffer, 0));
 
-      const obligationsNet = pendingRecExp + pendingDebts + pendingGoals + remainingCategoryLimits - pendingRecInc - pendingExtraInc;
+      const obligationsNet = pendingRecExp + pendingDebts + pendingGoals + remainingCategoryLimits + endCashBuf - pendingRecInc - pendingExtraInc;
       const bufVal = ((Math.max(0, safeNum(s.endMonthTankBufferKm, 100)) * activeCons) / 100) * fuelPrice;
 
-      // Exact live formula: refuel & weekend fuel inside 18k are invariant
+      // Точная формула: заправки АЗС и бензин выходных внутри 18к не создают скачков цели
       const M_net_now = obligationsNet - currentCash;
       const remainingKmNow = rateInvalid ? 0 : Math.max(0, (M_net_now - currentTank.valueUah + bufVal) / safeN_km);
       const remainingAppRevenueNow = Math.round(remainingKmNow * R_km);
@@ -1671,16 +1810,17 @@
       const evenUnitRateStart = totalUnits > 0 ? appRevNeededStartToday / totalUnits : 0;
       const smartUnitRateStart = totalWeighted > 0 ? appRevNeededStartToday / totalWeighted : 0;
 
-      const todayTargetTotal = isCurrentMonth
+      let todayTargetTotal = isCurrentMonth
         ? Math.round(s.distributionMode === 'smart'
             ? smartUnitRateStart * todayUnit * todayWeight
             : evenUnitRateStart * todayUnit)
         : 0;
 
       const todayClosed = isCurrentMonth && !!state.closedDays[activeDate];
-      const todayRemaining = todayClosed ? 0 : Math.max(0, todayTargetTotal - todayEarned);
-      const todaySurplus = Math.max(0, todayEarned - todayTargetTotal);
+      let todayRemaining = todayClosed ? 0 : Math.max(0, todayTargetTotal - todayEarned);
+      let todaySurplus = Math.max(0, todayEarned - todayTargetTotal);
 
+      // Чистый накопленный запас на отдых (учитывает и перевыполнения, и недоборы прошлых дней)
       let accumulatedSurplus = 0;
       const fullShiftRef = Math.round(evenUnitRateStart || 3900);
       if (isCurrentMonth) {
@@ -1688,13 +1828,18 @@
         state.shiftLogs
           .filter(l => l.mode === 'shift' && getMonthKey(l.date) === ym && l.date < activeDate)
           .forEach(l => { pastByDate[l.date] = (pastByDate[l.date] || 0) + safeNum(l.appBalance); });
-        Object.entries(pastByDate).forEach(([ds, sumBal]) => {
-          const expected = fullShiftRef * (getScheduledUnit(ds) || 1);
-          if (sumBal > expected) accumulatedSurplus += (sumBal - expected);
-        });
-        accumulatedSurplus += todaySurplus;
+        let netPastDelta = 0;
+        const startCheck = firstDate < s.startDate ? s.startDate : firstDate;
+        for (let ds = startCheck; ds < activeDate; ds = addDaysStr(ds, 1)) {
+          const u = getScheduledUnit(ds);
+          const actual = pastByDate[ds] || 0;
+          if (u > 0 || actual > 0) {
+            netPastDelta += (actual - fullShiftRef * u);
+          }
+        }
+        const todayDelta = todayClosed ? (todayEarned - todayTargetTotal) : todaySurplus;
+        accumulatedSurplus = Math.max(0, Math.round(netPastDelta + todayDelta));
       }
-      accumulatedSurplus = Math.round(accumulatedSurplus);
 
       const futureAfterToday = futureDays.filter(fd => !isCurrentMonth || fd.dateStr > activeDate);
       const unitsAfterToday = futureAfterToday.reduce((a, b) => a + b.unit, 0);
@@ -1714,6 +1859,14 @@
 
       const hourlyRates = getWeekdayHourlyRates();
       const dayPlans = {};
+      const recalcDayMetrics = dp => {
+        dp.estKm = R_km > 0 ? Math.round(dp.targetApp / R_km) : 0;
+        dp.estFuelUah = Math.round(dp.estKm * F_km);
+        dp.estNetUah = Math.max(0, dp.targetApp - dp.estFuelUah);
+        dp.estHours = dp.targetApp > 0 && dp.estRate > 0 ? Number((dp.targetApp / dp.estRate).toFixed(1)) : 0;
+        dp.isOverload = !dp.isPast && dp.estHours > safeNum(s.maxShiftHours, 10);
+      };
+
       for (let d = 1; d <= daysInMonth; d++) {
         const dateStr = `${ym}-${String(d).padStart(2, '0')}`;
         const unit = getScheduledUnit(dateStr);
@@ -1735,16 +1888,58 @@
             : futureEvenRate * unit);
         }
 
-        const estKm = R_km > 0 ? Math.round(targetApp / R_km) : 0;
-        const estFuelUah = Math.round(estKm * F_km);
-        const estNetUah = Math.max(0, targetApp - estFuelUah);
-        const estHours = targetApp > 0 && estRate > 0 ? Number((targetApp / estRate).toFixed(1)) : 0;
-
-        dayPlans[dateStr] = {
-          dateStr, unit, targetApp, estKm, estFuelUah, estNetUah, estHours, estRate,
-          actualApp, actualKm, actualHours, isPast, isToday,
-          isOverload: !isPast && estHours > safeNum(s.maxShiftHours, 10)
+        const dp = {
+          dateStr, unit, targetApp, estKm: 0, estFuelUah: 0, estNetUah: 0, estHours: 0, estRate,
+          actualApp, actualKm, actualHours, isPast, isToday, isOverload: false
         };
+        recalcDayMetrics(dp);
+        dayPlans[dateStr] = dp;
+      }
+
+      // Авто-балансировка под промежуточные дедлайны (чтобы не было разрыва до 16 дек / вторников,
+      // пока в конце месяца ещё есть смены, откуда можно перенести часть нормы вперёд)
+      let frontLoaded = null;
+      if (!isPastMonth && !rateInvalid) {
+        for (let pass = 0; pass < 2; pass++) {
+          const gap = findWorstIntermediateGap(ym, dayPlans, horizonStart, currentCash, currentTank.liters, R_km, activeCons);
+          if (!gap) break;
+          const beforeDays = Object.values(dayPlans).filter(dp =>
+            !dp.isPast && dp.dateStr <= gap.date && dp.unit > 0 && !(dp.isToday && todayClosed)
+          );
+          const afterDays = Object.values(dayPlans).filter(dp =>
+            !dp.isPast && dp.dateStr > gap.date && dp.unit > 0 && dp.targetApp > 0
+          );
+          if (beforeDays.length === 0 || afterDays.length === 0) break;
+
+          const extraAppNeeded = Math.ceil((gap.deficit * R_km) / safeN_km) + 120;
+          const afterPool = afterDays.reduce((a, b) => a + b.targetApp, 0);
+          const shiftAmount = Math.min(extraAppNeeded, Math.max(0, afterPool));
+          if (shiftAmount < 80) break;
+
+          const beforeWeightSum = beforeDays.reduce((a, dp) =>
+            a + dp.unit * (s.distributionMode === 'smart' ? getDayWeight(dp.dateStr) : 1), 0
+          );
+          beforeDays.forEach(dp => {
+            const w = dp.unit * (s.distributionMode === 'smart' ? getDayWeight(dp.dateStr) : 1);
+            dp.targetApp += Math.round(shiftAmount * (w / Math.max(0.001, beforeWeightSum)));
+            recalcDayMetrics(dp);
+          });
+          afterDays.forEach(dp => {
+            const cut = Math.round(shiftAmount * (dp.targetApp / Math.max(1, afterPool)));
+            dp.targetApp = Math.max(0, dp.targetApp - cut);
+            recalcDayMetrics(dp);
+          });
+
+          if (isCurrentMonth && dayPlans[activeDate] && !todayClosed) {
+            todayTargetTotal = dayPlans[activeDate].targetApp;
+            todayRemaining = Math.max(0, todayTargetTotal - todayEarned);
+            todaySurplus = Math.max(0, todayEarned - todayTargetTotal);
+          }
+          frontLoaded = {
+            date: gap.date,
+            amount: (frontLoaded ? frontLoaded.amount : 0) + Math.round(shiftAmount)
+          };
+        }
       }
 
       const monthEarnedTotal = state.shiftLogs
@@ -1758,7 +1953,7 @@
         remainingAppRevenueNow, monthEarnedTotal,
         totalUnits, unitsAfterToday,
         todayTargetTotal, todayEarned, todayRemaining, todaySurplus, todayClosed,
-        accumulatedSurplus, fullShiftRef, dayPlans
+        accumulatedSurplus, fullShiftRef, dayPlans, frontLoaded
       };
     }
 
@@ -1770,7 +1965,9 @@
       const startDate = state.settings.startDate;
       const activeDate = state.activeDate;
       const nextYm = addMonthsYM(ym, 1);
-      const nextPlan = includeNextWeek ? computeMonthPlan(nextYm) : null;
+      const nextPlan = includeNextWeek
+        ? computeMonthPlan(nextYm, { startCashOverride: Math.max(0, safeNum(state.settings.endMonthCashBuffer, 0)) })
+        : null;
 
       let cash = ym <= getMonthKey(startDate)
         ? safeNum(state.settings.startCash)
@@ -1784,21 +1981,42 @@
       const rows = [];
       let firstGap = null;
 
-      const leisureRemByMonth = {};
+      // Расчёт остатков лимитов ВСЕХ категорий с лимитом (не только досуга)
+      const catRemByMonth = {};
       [ym, nextYm].forEach(mKey => {
-        const cat = state.categories.find(c => c.id === 'cat_leisure');
-        if (cat && safeNum(cat.monthlyLimit) > 0) {
-          const sp = getCategorySpentInMonth(cat.id, mKey);
-          const rem = Math.max(0, safeNum(cat.monthlyLimit) - sp.totalSpent);
+        const rem = getRemainingCategoryBudgetForMonth(mKey);
+        if (rem > 0) {
           const b = getMonthBounds(mKey);
-          let thurs = 0;
+          const thurs = [];
           for (let d = 1; d <= b.daysInMonth; d++) {
             const ds = `${mKey}-${String(d).padStart(2, '0')}`;
-            if (ds >= activeDate && parseDate(ds).getDay() === 4) thurs++;
+            if (ds >= activeDate && parseDate(ds).getDay() === 4) thurs.push(ds);
           }
-          leisureRemByMonth[mKey] = { rem, chunk: thurs > 0 ? Math.round(rem / thurs) : rem };
+          catRemByMonth[mKey] = {
+            rem,
+            thursdays: thurs,
+            lastDay: thurs.length > 0 ? thurs[thurs.length - 1] : b.lastDate,
+            chunk: thurs.length > 0 ? Math.round(rem / thurs.length) : rem
+          };
         }
       });
+
+      // Предрасчёт оставшегося топлива до конца текущего месяца (чтобы не покупать лишние 25л на 29 дек)
+      const simLitersAfterInYm = {};
+      let accL = 0;
+      for (let ds = lastDate; ds >= activeDate; ds = addDaysStr(ds, -1)) {
+        if (getMonthKey(ds) !== ym) break;
+        simLitersAfterInYm[ds] = accL;
+        const dp = plan.dayPlans[ds];
+        const actualDayBal = state.shiftLogs
+          .filter(l => l.date === ds && l.mode === 'shift')
+          .reduce((a, b) => a + safeNum(b.appBalance), 0);
+        const isClosed = ds === activeDate && !!state.closedDays[activeDate];
+        const remT = dp && !isClosed ? Math.max(0, dp.targetApp - actualDayBal) : 0;
+        accL += plan.R_km > 0 ? ((remT / plan.R_km) * plan.activeCons) / 100 : 0;
+      }
+      const bufLiters = (Math.max(0, safeNum(state.settings.endMonthTankBufferKm, 100)) * plan.activeCons) / 100;
+      const cap = Math.max(1, safeNum(state.settings.tankCapacityLiters, 55));
 
       let cursor = firstDate < startDate ? startDate : firstDate;
       let safeGuard = 0;
@@ -1834,12 +2052,21 @@
             const simLiters = (simKm * plan.activeCons) / 100;
             events.push({ text: `План +${fmtNum(remTarget)} (~${Math.round(simKm)}км)`, cls: 'text-emerald' });
             tankLiters -= simLiters;
-            if (tankLiters < 6) {
-              const fillL = Math.max(Math.abs(tankLiters) + 10, Math.min(safeNum(state.settings.tankCapacityLiters, 55) * 0.55, 30));
-              const cost = Math.round(fillL * safeNum(state.settings.fuelPrice, 58.82));
-              tankLiters += fillL;
-              outflow += cost;
-              events.push({ text: `План АЗС −${fmtNum(cost)}`, cls: 'text-amber' });
+            if (tankLiters < 4) {
+              let fillL;
+              if (cYm === ym) {
+                const needToMonthEnd = Math.max(0, (simLitersAfterInYm[cursor] || 0) + bufLiters - tankLiters);
+                const stdFill = Math.min(cap * 0.55, 30);
+                fillL = Math.max(Math.max(0, -tankLiters) + 1.5, Math.min(stdFill, needToMonthEnd));
+              } else {
+                fillL = Math.max(Math.max(0, -tankLiters) + 4, Math.min(cap * 0.45, 22));
+              }
+              if (fillL > 0.1) {
+                const cost = Math.round(fillL * safeNum(state.settings.fuelPrice, 58.82));
+                tankLiters += fillL;
+                outflow += cost;
+                events.push({ text: `План АЗС −${fmtNum(cost)}`, cls: 'text-amber' });
+              }
             }
           }
         }
@@ -1858,18 +2085,23 @@
           events.push({ text: `${e.note || 'Трата'} −${fmtNum(e.amount)}`, cls: 'text-muted' });
         });
 
-        state.extraIncomes.filter(i => i.date === cursor).forEach(i => {
+        state.extraIncomes.forEach(i => {
+          const match = i.date === cursor || (cursor === activeDate && i.status === 'planned' && getMonthKey(i.date) === ym && i.date < activeDate);
+          if (!match) return;
           if (i.status === 'received' || isFuture) {
             inflow += safeNum(i.amount);
             events.push({ text: `${i.title} +${fmtNum(i.amount)}`, cls: 'text-blue' });
           }
         });
 
-        recAll.filter(r => r.date === cursor).forEach(r => {
+        recAll.forEach(r => {
+          if (r.preStart) return;
+          const isOverdue = cursor === activeDate && r.status === 'pending' && getMonthKey(r.date) === ym && r.date < activeDate;
+          if (r.date !== cursor && !isOverdue) return;
           if (r.type === 'income') {
             if (r.status === 'paid' || isFuture) { inflow += r.amount; events.push({ text: `${r.title} +${fmtNum(r.amount)}`, cls: 'text-blue' }); }
           } else {
-            if (r.status === 'paid' || isFuture) { outflow += r.amount; events.push({ text: `${r.title} −${fmtNum(r.amount)}`, cls: 'text-red' }); }
+            if (r.status === 'paid' || isFuture) { outflow += r.amount; events.push({ text: `${r.title}${isOverdue ? ' (просроч.)' : ''} −${fmtNum(r.amount)}`, cls: 'text-red' }); }
           }
         });
 
@@ -1883,27 +2115,36 @@
         });
 
         if (isFuture) {
-          state.debts.filter(d => d.dueDate === cursor).forEach(d => {
+          state.debts.forEach(d => {
             const rem = Math.max(0, safeNum(d.totalAmount) - safeNum(d.paidAmount));
-            if (rem > 0) { outflow += rem; events.push({ text: `Долг: ${d.title} −${fmtNum(rem)}`, cls: 'text-amber' }); }
+            if (rem <= 0) return;
+            const match = d.dueDate === cursor || (cursor === activeDate && d.dueDate < activeDate);
+            if (match) { outflow += rem; events.push({ text: `Долг: ${d.title} −${fmtNum(rem)}`, cls: 'text-amber' }); }
           });
-          state.goals.filter(g => g.includeInMonthPlan && g.dueDate === cursor).forEach(g => {
+          state.goals.forEach(g => {
+            if (!g.includeInMonthPlan) return;
             const rem = Math.max(0, safeNum(g.targetAmount) - safeNum(g.savedAmount));
-            if (rem > 0) { outflow += rem; events.push({ text: `Цель: ${g.title} −${fmtNum(rem)}`, cls: 'text-purple' }); }
+            if (rem <= 0) return;
+            const match = g.dueDate === cursor || (cursor === activeDate && g.dueDate < activeDate);
+            if (match) { outflow += rem; events.push({ text: `Цель: ${g.title} −${fmtNum(rem)}`, cls: 'text-purple' }); }
           });
-          if (parseDate(cursor).getDay() === 4 && leisureRemByMonth[cYm] && leisureRemByMonth[cYm].rem > 0) {
-            const chunk = Math.min(leisureRemByMonth[cYm].rem, leisureRemByMonth[cYm].chunk);
-            if (chunk > 0) {
-              leisureRemByMonth[cYm].rem -= chunk;
-              outflow += chunk;
-              events.push({ text: `Личные/досуг ~${fmtNum(chunk)}`, cls: 'text-muted' });
+          const catInfo = catRemByMonth[cYm];
+          if (catInfo && catInfo.rem > 0) {
+            const isBudgetDay = (catInfo.thursdays.length > 0 && parseDate(cursor).getDay() === 4) || (catInfo.thursdays.length === 0 && cursor === catInfo.lastDay);
+            if (isBudgetDay) {
+              const chunk = cursor === catInfo.lastDay ? catInfo.rem : Math.min(catInfo.rem, catInfo.chunk);
+              if (chunk > 0) {
+                catInfo.rem -= chunk;
+                outflow += chunk;
+                events.push({ text: `Лимиты трат ~${fmtNum(chunk)}`, cls: 'text-muted' });
+              }
             }
           }
         }
 
         cash += inflow - outflow;
         const isNextMonth = cYm !== ym;
-        if (cash < 0 && !firstGap && isFuture) {
+        if (cash < -10 && !firstGap && isFuture) {
           firstGap = { date: cursor, deficit: Math.abs(Math.round(cash)), events: events.map(e => e.text).join(', ') };
         }
 
@@ -1919,7 +2160,26 @@
       return { rows, firstGap };
     }
 
-    /* ==================== AI RECOMMENDATIONS ==================== */
+    /* ==================== VERIFIED AI RECOMMENDATIONS ==================== */
+    function simulateSchedulePatch(ym, patch) {
+      const backup = {};
+      Object.keys(patch).forEach(k => { backup[k] = state.scheduleOverrides[k]; });
+      Object.entries(patch).forEach(([k, v]) => { state.scheduleOverrides[k] = v; });
+      try {
+        const plan = computeMonthPlan(ym);
+        const cf = buildCashflowTimeline(ym, true, false);
+        const future = Object.values(plan.dayPlans).filter(d => !d.isPast && !d.isToday);
+        const overloadCount = future.filter(d => d.isOverload).length;
+        const maxHours = future.reduce((m, d) => Math.max(m, d.estHours), 0);
+        return { plan, cf, overloadCount, maxHours };
+      } finally {
+        Object.keys(patch).forEach(k => {
+          if (backup[k] === undefined) delete state.scheduleOverrides[k];
+          else state.scheduleOverrides[k] = backup[k];
+        });
+      }
+    }
+
     function generateRecommendations(ym) {
       if (!state.settings.showRecommendations) return [];
       const plan = computeMonthPlan(ym);
@@ -1941,34 +2201,83 @@
       }
 
       if (cf.firstGap) {
-        const fixDay = futureDays.find(d => d.unit === 0 && d.dateStr <= cf.firstGap.date)
-          || futureDays.find(d => d.unit === 0.5 && d.dateStr <= cf.firstGap.date);
-        recs.push({
-          tone: 'red',
-          badge: 'Кассовый разрыв',
-          title: `Нехватка ${fmt(cf.firstGap.deficit)} к ${formatRuDate(cf.firstGap.date, true)}`,
-          desc: `События: ${cf.firstGap.events || 'платежи'}.${fixDay ? ` Усиль ${formatRuDate(fixDay.dateStr, true)} до полной смены (1.0), чтобы закрыть разрыв.` : ' Усиль ближайшие смены.'}`,
-          btnText: fixDay ? `Применить: ${formatRuDate(fixDay.dateStr)} → 1.0` : null,
-          action: fixDay ? () => {
-            pushUndo(`${formatRuDate(fixDay.dateStr, true)} → полная смена 1.0`);
-            state.scheduleOverrides[fixDay.dateStr] = 1;
-            saveState(); renderAll(); showToast('График обновлён');
-          } : null
-        });
+        const gapDate = cf.firstGap.date;
+        const oldDeficit = cf.firstGap.deficit;
+        const gapInNextMonth = getMonthKey(gapDate) !== ym;
+
+        if (gapInNextMonth) {
+          // Разрыв в следующем месяце (например, 5 января) — добавление смены в этом месяце не увеличит остаток,
+          // нужна подушка на 1-е число (или смена в самом следующем месяце)
+          const addBuf = Math.ceil(oldDeficit / 100) * 100;
+          recs.push({
+            tone: 'red',
+            badge: 'Кассовый разрыв след. месяца',
+            title: `Нехватка ${fmt(oldDeficit)} к ${formatRuDate(gapDate, true)}`,
+            desc: `События: ${cf.firstGap.events || 'платежи'}. Чтобы пройти начало следующего месяца без минуса, заложите подушку +${fmt(addBuf)} на 1-е число — это плавно распределится по текущим сменам.`,
+            btnText: `Заложить подушку +${fmt(addBuf)}`,
+            action: () => {
+              pushUndo(`Подушка на 1-е число +${fmt(addBuf)}`);
+              state.settings.endMonthCashBuffer = safeNum(state.settings.endMonthCashBuffer) + addBuf;
+              saveState(); renderAll(); showToast(`Подушка увеличена на +${fmt(addBuf)}`);
+            }
+          });
+        } else {
+          // Ищем смену до даты разрыва и СИМУЛИРУЕМ её эффект перед рекомендацией
+          const cands = futureDays.filter(d => d.unit < 1 && d.dateStr <= gapDate);
+          let best = null;
+          cands.forEach(d => {
+            const sim = simulateSchedulePatch(ym, { [d.dateStr]: 1 });
+            const newDef = sim.cf.firstGap && getMonthKey(sim.cf.firstGap.date) === ym ? sim.cf.firstGap.deficit : 0;
+            if (newDef < oldDeficit - 50) {
+              if (!best || newDef < best.newDef) best = { day: d, newDef };
+            }
+          });
+
+          if (best) {
+            const effectTxt = best.newDef === 0
+              ? 'Разрыв полностью закроется (0 ₴ ✓).'
+              : `Разрыв снизится с −${fmt(oldDeficit)} до −${fmt(best.newDef)}.`;
+            recs.push({
+              tone: 'red',
+              badge: 'Кассовый разрыв',
+              title: `Нехватка ${fmt(oldDeficit)} к ${formatRuDate(gapDate, true)}`,
+              desc: `События: ${cf.firstGap.events || 'платежи'}. Усильте ${formatRuDate(best.day.dateStr, true)} до 1.0 — ${effectTxt}`,
+              btnText: `Применить: ${formatRuDate(best.day.dateStr)} → 1.0`,
+              action: () => {
+                pushUndo(`${formatRuDate(best.day.dateStr, true)} → полная смена 1.0`);
+                state.scheduleOverrides[best.day.dateStr] = 1;
+                saveState(); renderAll(); showToast('График обновлён');
+              }
+            });
+          } else {
+            recs.push({
+              tone: 'red',
+              badge: 'Кассовый разрыв',
+              title: `Нехватка ${fmt(oldDeficit)} к ${formatRuDate(gapDate, true)}`,
+              desc: `События: ${cf.firstGap.events || 'платежи'}. Все смены до этой даты уже полные — добавление смен позже не закроет дату. Варианты: уменьшите лимит трат, перенесите часть долга/цели или сделайте перевыполнение в ближайшие дни.`,
+              btnText: 'Открыть планы →',
+              action: () => switchTab('plans')
+            });
+          }
+        }
       }
 
       if (plan.accumulatedSurplus >= plan.fullShiftRef && plan.fullShiftRef > 0 && !cf.firstGap) {
-        const cand = futureDays.find(d => d.unit === 1 && [1, 2, 3, 4].includes(parseDate(d.dateStr).getDay()));
-        if (cand) {
+        const cands = futureDays.filter(d => d.unit === 1 && [1, 2, 3, 4].includes(parseDate(d.dateStr).getDay()));
+        const safeCand = cands.find(d => {
+          const sim = simulateSchedulePatch(ym, { [d.dateStr]: 0 });
+          return !sim.cf.firstGap && sim.overloadCount === 0;
+        });
+        if (safeCand) {
           recs.push({
             tone: 'emerald',
             badge: '🌴 Заработан выходной',
             title: `Запас ${fmt(plan.accumulatedSurplus)} покрывает полную смену`,
-            desc: `Можно сделать ${formatRuDate(cand.dateStr, true)} выходным — месячные цели останутся в графике.`,
-            btnText: `Сделать ${formatRuDate(cand.dateStr)} выходным`,
+            desc: `Проверено по прогнозу: можно сделать ${formatRuDate(safeCand.dateStr, true)} выходным без кассовых разрывов и перегрузок.`,
+            btnText: `Сделать ${formatRuDate(safeCand.dateStr)} выходным`,
             action: () => {
-              pushUndo(`${formatRuDate(cand.dateStr, true)} → выходной`);
-              state.scheduleOverrides[cand.dateStr] = 0;
+              pushUndo(`${formatRuDate(safeCand.dateStr, true)} → выходной`);
+              state.scheduleOverrides[safeCand.dateStr] = 0;
               saveState(); renderAll(); showToast('Выходной добавлен');
             }
           });
@@ -1980,10 +2289,50 @@
           tone: 'emerald',
           badge: 'Эффективность ₴/км',
           title: `Факт ${stats5.factRevPerKm} ₴/км выше плановых ${plan.R_km} ₴/км`,
-          desc: 'Ты зарабатываешь больше с каждого километра — значит тратишь меньше на бензин. Можно применить фактическую ставку уже сейчас.',
+          desc: 'Вы зарабатываете больше с каждого километра — значит меньше уходит на бензин. Можно применить фактическую ставку уже сейчас.',
           btnText: `Применить ${stats5.factRevPerKm} ₴/км`,
           action: () => applyActualRatesNow()
         });
+      }
+
+      const overloaded = futureDays.filter(d => d.isOverload);
+      if (overloaded.length > 0) {
+        const curMaxH = overloaded.reduce((m, d) => Math.max(m, d.estHours), 0);
+        const offCands = futureDays.filter(d => d.unit < 1);
+        let bestFix = null;
+        offCands.forEach(d => {
+          const targetU = d.unit === 0 ? 0.5 : 1;
+          const sim = simulateSchedulePatch(ym, { [d.dateStr]: targetU });
+          if (sim.overloadCount < overloaded.length || sim.maxHours < curMaxH - 0.3) {
+            if (!bestFix || sim.overloadCount < bestFix.sim.overloadCount || (sim.overloadCount === bestFix.sim.overloadCount && sim.maxHours < bestFix.sim.maxHours)) {
+              bestFix = { day: d, targetU, sim };
+            }
+          }
+        });
+
+        if (bestFix) {
+          recs.push({
+            tone: 'red',
+            badge: `Перегрузка >${state.settings.maxShiftHours} ч`,
+            title: `${overloaded.length} дн. требуют >${state.settings.maxShiftHours} ч (пик ~${curMaxH} ч)`,
+            desc: `Добавьте ${bestFix.targetU} в ${formatRuDate(bestFix.day.dateStr, true)} — пик снизится до ~${bestFix.sim.maxHours} ч.`,
+            btnText: `Добавить ${bestFix.targetU} в ${formatRuDate(bestFix.day.dateStr)}`,
+            action: () => {
+              pushUndo(`${formatRuDate(bestFix.day.dateStr, true)} → ${bestFix.targetU}`);
+              state.scheduleOverrides[bestFix.day.dateStr] = bestFix.targetU;
+              saveState(); renderAll(); showToast('Нагрузка снижена');
+            }
+          });
+        } else if (state.settings.distributionMode === 'even') {
+          recs.push({
+            tone: 'red',
+            badge: `Перегрузка >${state.settings.maxShiftHours} ч`,
+            title: `${overloaded.length} дн. требуют >${state.settings.maxShiftHours} ч (напр. ${formatRuDate(overloaded[0].dateStr)}: ~${overloaded[0].estHours} ч)`,
+            desc: 'Переключите распределение на «Умный по дням», чтобы перенести объём на быстрые Пт–Сб (600–700+ ₴/ч).',
+            btnText: 'Включить умный план',
+            action: () => setDistMode('smart')
+          });
+        }
       }
 
       const allDays = Object.values(plan.dayPlans);
@@ -1992,46 +2341,30 @@
         if (d.unit === 1) { streak++; if (streak >= 5 && !d.isPast && !d.isToday && !fifthDay) fifthDay = d; }
         else streak = 0;
       }
-      if (fifthDay) {
-        recs.push({
-          tone: 'amber',
-          badge: 'Защита от выгорания',
-          title: `5+ полных смен подряд (пик: ${formatRuDate(fifthDay.dateStr, true)})`,
-          desc: `Облегчи ${formatRuDate(fifthDay.dateStr, true)} до полдня (0.5), чтобы не просадить темп ₴/ч.`,
-          btnText: `Облегчить ${formatRuDate(fifthDay.dateStr)} → 0.5`,
-          action: () => {
-            pushUndo(`${formatRuDate(fifthDay.dateStr, true)} → полдня 0.5`);
-            state.scheduleOverrides[fifthDay.dateStr] = 0.5;
-            saveState(); renderAll(); showToast('Смена облегчена до 0.5');
-          }
-        });
+      if (fifthDay && !cf.firstGap) {
+        const simBurn = simulateSchedulePatch(ym, { [fifthDay.dateStr]: 0.5 });
+        if (!simBurn.cf.firstGap && simBurn.overloadCount === 0) {
+          recs.push({
+            tone: 'amber',
+            badge: 'Защита от выгорания',
+            title: `5+ полных смен подряд (пик: ${formatRuDate(fifthDay.dateStr, true)})`,
+            desc: `Облегчите ${formatRuDate(fifthDay.dateStr, true)} до полдня (0.5) — проверено, кассовых разрывов и перегрузок не возникнет.`,
+            btnText: `Облегчить ${formatRuDate(fifthDay.dateStr)} → 0.5`,
+            action: () => {
+              pushUndo(`${formatRuDate(fifthDay.dateStr, true)} → полдня 0.5`);
+              state.scheduleOverrides[fifthDay.dateStr] = 0.5;
+              saveState(); renderAll(); showToast('Смена облегчена до 0.5');
+            }
+          });
+        }
       }
 
-      const overloaded = futureDays.filter(d => d.isOverload);
-      if (overloaded.length > 0) {
-        const offCand = futureDays.find(d => d.unit === 0);
-        recs.push({
-          tone: 'red',
-          badge: `Перегрузка >${state.settings.maxShiftHours} ч`,
-          title: `${overloaded.length} дн. требуют >${state.settings.maxShiftHours} ч (напр. ${formatRuDate(overloaded[0].dateStr)}: ~${overloaded[0].estHours} ч)`,
-          desc: offCand
-            ? `Добавь полдня (0.5) в ${formatRuDate(offCand.dateStr, true)}, чтобы разгрузить смены.`
-            : 'Переключи распределение на «Умный по дням», чтобы перекинуть объём на быстрые Пт–Сб.',
-          btnText: offCand ? `Добавить 0.5 в ${formatRuDate(offCand.dateStr)}` : (state.settings.distributionMode === 'even' ? 'Включить умный план' : null),
-          action: offCand ? () => {
-            pushUndo(`${formatRuDate(offCand.dateStr, true)} → полдня 0.5`);
-            state.scheduleOverrides[offCand.dateStr] = 0.5;
-            saveState(); renderAll();
-          } : (state.settings.distributionMode === 'even' ? () => setDistMode('smart') : null)
-        });
-      }
-
-      if (state.settings.distributionMode === 'even' && futureDays.length >= 4) {
+      if (state.settings.distributionMode === 'even' && futureDays.length >= 4 && recs.length < 3) {
         recs.push({
           tone: 'purple',
           badge: 'Прибыльные Пт–Сб',
           title: 'Перекинуть нагрузку на Пт–Сб (600–700+ ₴/ч) и разгрузить будни?',
-          desc: 'В «Умном плане» Пн–Вт станут легче на ~12%, а основную кассу заберёшь в пиковые Пт–Сб за меньше часов.',
+          desc: 'В «Умном плане» Пн–Вт станут легче на ~12%, а основную кассу заберёте в пиковые Пт–Сб за меньше часов.',
           btnText: 'Применить к графику',
           action: () => setDistMode('smart')
         });
@@ -2176,8 +2509,9 @@
         const tPct = plan.todayTargetTotal > 0 ? Math.min(100, Math.round((plan.todayEarned / plan.todayTargetTotal) * 100)) : (plan.todayEarned > 0 ? 100 : 0);
         document.getElementById('dash-today-done').textContent = `Сегодня сделано: ${fmt(plan.todayEarned)}`;
         document.getElementById('dash-today-bar').style.width = `${tPct}%`;
+        const flNote = plan.frontLoaded ? ` · учтён дедлайн ${formatRuDate(plan.frontLoaded.date)}` : '';
         document.getElementById('dash-today-breakdown').textContent = u > 0
-          ? `~${todayPlan.estKm} км · топливо ~${fmt(todayPlan.estFuelUah)} · чистыми ~${fmt(todayPlan.estNetUah)} · ~${todayPlan.estHours} ч${todayPlan.isOverload ? ' (! >' + state.settings.maxShiftHours + 'ч)' : ''}`
+          ? `~${todayPlan.estKm} км · топливо ~${fmt(todayPlan.estFuelUah)} · чистыми ~${fmt(todayPlan.estNetUah)} · ~${todayPlan.estHours} ч${todayPlan.isOverload ? ' (! >' + state.settings.maxShiftHours + 'ч)' : ''}${flNote}`
           : 'Сегодня выходной — можно отдыхать или сделать запас вперёд';
       } else {
         const avgShift = plan.totalUnits > 0 ? Math.round(plan.remainingAppRevenueNow / plan.totalUnits) : 0;
@@ -2472,8 +2806,16 @@
               <div class="item-left">
                 <div class="item-title">
                   ${escapeHtml(r.title)}
-                  <span class="badge ${r.status === 'paid' ? 'badge-emerald' : 'badge-amber'}">${r.status === 'paid' ? (r.type === 'income' ? 'Получено ✓' : 'Оплачено ✓') : 'Ожидается'}</span>
+                  <span class="badge ${r.status === 'paid' ? 'badge-emerald' : 'badge-amber'}">${r.preStart ? 'Учтено в старте ✓' : (r.status === 'paid' ? (r.type === 'income' ? 'Получено ✓' : 'Оплачено ✓') : 'Ожидается')}</span>
                 </div>
+                <div class="item-meta">${formatRuDate(r.date, true)}</div>
+              </div>
+              <div class="item-right">
+                <span class="tabular ${r.type === 'income' ? 'text-blue' : ''}" style="font-weight:800;">${r.type === 'income' ? '+' : '−'}${fmt(r.amount)}</span>
+                ${r.preStart ? '' : `<button class="btn btn-xs ${r.status === 'paid' ? 'btn-ghost' : 'btn-emerald'}" onclick="toggleRecurringStatus('${r.id}')">
+                  ${r.status === 'paid' ? 'Снять' : (r.type === 'income' ? 'Получено' : 'Оплачено')}
+                </button>`}
+              </div>
                 <div class="item-meta">${formatRuDate(r.date, true)}</div>
               </div>
               <div class="item-right">
@@ -2675,6 +3017,7 @@
       document.getElementById('set-price').value = s.fuelPrice;
       document.getElementById('set-cap').value = s.tankCapacityLiters;
       document.getElementById('set-buffer-km').value = s.endMonthTankBufferKm;
+      document.getElementById('set-cash-buffer').value = safeNum(s.endMonthCashBuffer, 0);
       document.getElementById('set-formula-info').textContent = `Активно: ${effRkm.toFixed(1)} ₴/км − ${F_km.toFixed(2)} ₴/км бензин = ${N_km.toFixed(2)} ₴/км чистыми`;
 
       document.getElementById('set-auto-learn').checked = !!s.autoLearnHourly;
@@ -2757,6 +3100,7 @@
       const price = safeNum(document.getElementById('set-price').value, 58.82);
       const cap = safeNum(document.getElementById('set-cap').value, 55);
       const buf = Math.max(0, safeNum(document.getElementById('set-buffer-km').value, 100));
+      const cashBuf = Math.max(0, Math.round(safeNum(document.getElementById('set-cash-buffer').value, 0)));
       if (rkm <= 0 || cons <= 0 || price <= 0 || cap <= 0) { showToast('Значения должны быть больше 0'); return; }
 
       const stats5 = getFiveShiftStats();
@@ -2769,6 +3113,7 @@
       state.settings.fuelPrice = price;
       state.settings.tankCapacityLiters = cap;
       state.settings.endMonthTankBufferKm = buf;
+      state.settings.endMonthCashBuffer = cashBuf;
       saveState(); renderAll(); showToast('Настройки модели сохранены');
     }
 
