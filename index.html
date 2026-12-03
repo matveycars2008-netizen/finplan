@@ -915,6 +915,10 @@
             <input type="number" id="set-base-cons" step="0.1" inputmode="decimal" class="input tabular" />
           </div>
           <div class="form-group">
+            <label class="form-label">Цена бензина (₴/л)</label>
+            <input type="number" id="set-price" step="0.01" inputmode="decimal" class="input tabular" />
+          </div>
+        </div>
         <div class="grid grid-3" style="margin-bottom:12px;">
           <div class="form-group">
             <label class="form-label">Объём бака (л) для «До полного»</label>
@@ -2816,14 +2820,6 @@
                   ${r.status === 'paid' ? 'Снять' : (r.type === 'income' ? 'Получено' : 'Оплачено')}
                 </button>`}
               </div>
-                <div class="item-meta">${formatRuDate(r.date, true)}</div>
-              </div>
-              <div class="item-right">
-                <span class="tabular ${r.type === 'income' ? 'text-blue' : ''}" style="font-weight:800;">${r.type === 'income' ? '+' : '−'}${fmt(r.amount)}</span>
-                <button class="btn btn-xs ${r.status === 'paid' ? 'btn-ghost' : 'btn-emerald'}" onclick="toggleRecurringStatus('${r.id}')">
-                  ${r.status === 'paid' ? 'Снять' : (r.type === 'income' ? 'Получено' : 'Оплачено')}
-                </button>
-              </div>
             </div>
           `).join('');
 
@@ -3832,7 +3828,18 @@
           const parsed = JSON.parse(e.target.result);
           if (!parsed || !parsed.settings || !Array.isArray(parsed.shiftLogs)) throw new Error('bad');
           pushUndo('Импорт бэкапа JSON');
-          state = { ...createDec2026State(), ...parsed };
+          const def = createDec2026State();
+          state = {
+            ...def,
+            ...parsed,
+            settings: {
+              ...def.settings,
+              ...(parsed.settings || {}),
+              rates: { ...def.settings.rates, ...(parsed.settings?.rates || {}) },
+              dayWeights: { ...def.settings.dayWeights, ...(parsed.settings?.dayWeights || {}) }
+            },
+            closedDays: parsed.closedDays || {}
+          };
           saveState(); renderAll(); showToast('Бэкап успешно восстановлен');
         } catch (err) {
           showToast('Ошибка: некорректный файл JSON');
